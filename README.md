@@ -1,14 +1,39 @@
 # outbox-list
 
-Offline-first list sync for **React Native** (and React web).
+**The list just went offline. Keep the edit.**
 
-Optimistic CRUD lands in the UI immediately, mutations are stored in a durable **outbox**, and `flush()` pushes them when you’re back online. Conflicts can be surfaced or auto-resolved.
+`outbox-list` writes optimistic CRUD into the UI, stores each mutation in a durable outbox, and `flush()` pushes them when you are back online.
 
-## Why it exists
+![Playground with a synced task list and an empty outbox](./assets/demo-playground.png)
 
-Mobile lists fail in boring ways: flaky networks, double edits, app kills mid-save. `outbox-list` gives you a small, testable core for that problem without pulling in a full sync engine.
+In this demo, two tasks start synced. Toggle offline, add a task, and the mutation waits in the outbox until the mock API accepts it.
 
-## Install
+## See it in 30 seconds
+
+```bash
+git clone https://github.com/aminakhtar5595/outbox-list.git
+cd outbox-list
+npm install
+npm run dev
+```
+
+Open the playground at [http://127.0.0.1:43124](http://127.0.0.1:43124). Go offline. Add a task.
+
+## What just queued
+
+![Offline playground with Restock the van pending and an upsert in the outbox](./assets/demo-offline.png)
+
+| Step | What the list did |
+| --- | --- |
+| Go offline | Flush is gated, so the queue stays put |
+| Add `Restock the van` | The row appears immediately as `pending` |
+| Check the outbox | One `upsert` is waiting to push |
+
+Reconnect with **Force conflicts on flush**. The mock API returns a newer server title, and the row stays unresolved until you pick a side:
+
+![Conflict row showing Keep mine and Take server after a forced flush](./assets/demo-conflict.png)
+
+## Add it to your app
 
 ```bash
 npm install outbox-list
@@ -16,8 +41,6 @@ npm install outbox-list
 # recommended on RN:
 npm install @react-native-async-storage/async-storage
 ```
-
-## Quick start (React Native)
 
 ```tsx
 import AsyncStorage from "@react-native-async-storage/async-storage";
@@ -34,16 +57,14 @@ const store = createOutboxList<Task>({
   key: "tasks",
   storage: createAsyncStorageAdapter(AsyncStorage),
   sync: async (mutations) => {
-    // Send to your API. Return which clientMutationIds were accepted.
     const accepted = await api.pushMutations(mutations);
     return { accepted };
   },
-  // "local-wins" | "remote-wins" | (local, remote) => merged
   resolveConflict: "local-wins",
 });
 
 export function TaskScreen() {
-  const { items, ready, upsert, remove, flush, online, setOnline, pendingCount } =
+  const { items, ready, upsert, remove, flush, online, pendingCount } =
     useOutboxList(store);
 
   if (!ready) return <Text>Loading…</Text>;
@@ -53,7 +74,6 @@ export function TaskScreen() {
       <Text>{online ? `${pendingCount} pending` : "Offline"}</Text>
       <Button title="Add" onPress={() => upsert({ title: "New", done: false })} />
       <Button title="Sync" onPress={() => void flush()} />
-      <Button title="Toggle net" onPress={() => setOnline(!online)} />
       <FlatList
         data={items}
         keyExtractor={(row) => row.id}
@@ -68,7 +88,39 @@ export function TaskScreen() {
 }
 ```
 
-## Core API
+`createOutboxList` is the store. `useOutboxList` hydrates it and feeds FlatList-style UIs on React Native and web.
+
+## Flush when you are back
+
+```ts
+await store.flush();
+store.pull(serverRows);
+store.resolve(id, "local"); // or "remote", or a merged payload
+store.setOnline(true); // reconnect flushes automatically
+```
+
+Your `sync` function returns the `clientMutationId` values the API accepted, plus any conflicts:
+
+```ts
+return {
+  accepted: ["m_123"],
+  conflicts: [
+    {
+      clientMutationId: "m_456",
+      remote: { id: "row_1", data: { title: "Server edit", done: true }, updatedAt: 42 },
+    },
+  ],
+};
+```
+
+## What gets tracked
+
+| Status | What it means |
+| --- | --- |
+| `pending` | The local write is in the UI and waiting in the outbox |
+| `synced` | The server accepted the mutation |
+| `conflict` | The server returned a newer remote row |
+| `deleted` | Hidden after a local delete, then dropped after ack |
 
 | Method | Purpose |
 | --- | --- |
@@ -76,39 +128,46 @@ export function TaskScreen() {
 | `update(id, patch)` | Patch helper |
 | `remove(id)` | Optimistic delete + enqueue |
 | `flush()` | Push the outbox via your `sync` fn |
-| `pull(records)` | Merge server rows (fetch / websocket) |
+| `pull(records)` | Merge server rows from fetch or websocket |
 | `resolve(id, "local" \| "remote" \| data)` | Finish a conflict |
 | `setOnline(boolean)` | Gate flushes; auto-flush on reconnect |
 | `hydrate()` | Load durable state (also done by the hook) |
 
-### Storage adapters
+Storage adapters:
 
 - `createAsyncStorageAdapter(AsyncStorage)` — React Native
 - `createLocalStorageAdapter()` — web / Expo web demos
 - `createMemoryStorage()` — tests
 
-### Conflict helpers
+Conflict helpers:
 
-- `"local-wins"` / `"remote-wins"`
-- `mergeShallow(local, remote)`
-- `lastWriteWins(local, remote)` when you stamp `updatedAt`
+- `"local-wins"` still surfaces the conflict so the UI can confirm
+- `"remote-wins"` takes the server row
+- `mergeShallow(local, remote)` and `lastWriteWins(local, remote)` auto-merge when you stamp `updatedAt`
 
-## Demo
+Repeated edits to the same row collapse into one queued mutation.
+
+## Run the tests
 
 ```bash
-npm install
-npm run dev
+npm test
 ```
 
-Playground: [http://127.0.0.1:43124](http://127.0.0.1:43124)
+The suite covers optimistic writes, offline gating, mutation collapse, conflict resolution, and hydrate.
 
-## Scripts
+## Why it exists
 
-| Command | Description |
-| --- | --- |
-| `npm run dev` | Interactive playground |
-| `npm test` | Vitest suite |
-| `npm run build` | Library bundle + types |
+Mobile lists fail in boring ways: flaky networks, double edits, and app kills mid-save. `outbox-list` gives you a small loop for that problem:
+
+1. Write locally and show the row immediately
+2. Keep the mutation in a durable outbox
+3. Flush when you are online, then surface or auto-resolve conflicts
+
+## Roadmap
+
+- Follow device connectivity with NetInfo
+- Retry a failed flush with backoff
+- Pull large lists with a cursor
 
 ## License
 
